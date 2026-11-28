@@ -12,6 +12,24 @@ The OSG image is the upstream systemd testpoint with a small layer on top (`Dock
 - **No port 80.** Apache listens on 443 only.
 - **Detection.** The label `org.osg-htc.testpoint.features` lists these features (`exporter-acl instance-secrets tls-auto state-dirs`) for deployment scripts.
 
+### Tags and releases
+
+| Tag | Meaning |
+| :--- | :--- |
+| `production` (and `latest`) | What sites should run. Moved only by `promote-tag.yml`, after a canary soak. |
+| `test` | Canary channel: the newest smoke-tested build. Hosts on `:test` take it at their next auto-update. |
+| `X.Y.Z-osgN` | One build, never moved. `X.Y.Z` is the `perfsonar-testpoint` package version inside the image; `N` counts OSG builds of that version. |
+
+Release flow:
+
+1. **Build.** `build-osg-image.yml` builds the OSG layer for amd64 and arm64 on the upstream image pinned by digest in `osg/BASE_IMAGE`, applies pending apt updates, and runs `.github/scripts/smoke-test.sh` on each architecture: systemd healthy, per-instance secrets replaced, no port 80, `/pscheduler/` answering, exporters open to loopback and an allowed client and 403 to anyone else, `pscheduler troubleshoot` passing. It then publishes `X.Y.Z-osgN` and `test`. It runs every Monday (security refresh) and on demand; it publishes only when the content changed (base digest, OSG layer or installed packages), and pull requests that touch the layer get the build and smoke test without publishing.
+2. **Soak.** Run a canary host on `:test` for a day or so.
+3. **Promote.** Run `promote-tag.yml` with source `X.Y.Z-osgN`, the index digest from the build summary as `expected_digest`, target `production` and additional tag `latest`. It resolves the source once and points every target at that digest.
+
+To move to a new upstream release, update `osg/BASE_IMAGE` (`repo:tag@sha256:<index digest>`) in a pull request. `build-patched-image.yml` remains as a fallback that builds the upstream image from source (a tag or a branch) when no upstream image is published; it is amd64 only and has no smoke test.
+
+Images carry OCI labels: `org.opencontainers.image.version` (perfSONAR version), `.revision` (this repository's commit), `.base.name` and `.base.digest`, plus `org.osg-htc.testpoint.content-sha256` (the content key) and `org.osg-htc.testpoint.build` (the workflow run).
+
 ## Upstream
 
 Please submit problems to:
