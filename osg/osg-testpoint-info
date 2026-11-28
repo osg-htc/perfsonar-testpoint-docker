@@ -17,7 +17,13 @@ Top level (schema "osg-testpoint/1"; fields are only added within a schema):
   lookup_service                    {client_uuid, hosts: [{names, addresses}]} (one per registered NIC)
   interfaces                        [{name, mtu, speed_mbps, ipv4, ipv6, hostnames}]
   psconfig                          {remotes: [url]}
-  clock                             {synchronized, source} (pScheduler's /pscheduler/clock)
+  clock                             {synchronized, source, reference, stratum, source_from}:
+                                    pScheduler's /pscheduler/clock; when pScheduler cannot name
+                                    the source (chronyc is not in the container, so it reports
+                                    "unknown"), source/reference/stratum come from the host's
+                                    chrony metrics (source "chrony", reference e.g. "PHC0" or the
+                                    NTP server, as pScheduler would report it); source_from says
+                                    which ("pscheduler" or "host")
   services                          {unit: active|inactive|failed}
   host                              from the host's node_exporter textfiles when present:
                                     {image, chrony, flowd_go, tools, units}
@@ -180,9 +186,25 @@ def pscheduler_clock():
     try:
         with urllib.request.urlopen("https://localhost/pscheduler/clock", context=ctx, timeout=10) as r:
             d = json.load(r)
-        return {"synchronized": bool(d.get("synchronized")), "source": d.get("source")}
+        return {"synchronized": bool(d.get("synchronized")), "source": d.get("source"),
+                "reference": d.get("reference")}
     except (OSError, ValueError):
         return None
+
+
+def clock_info(ps, host):
+    """pScheduler's clock state, with the source filled in from the host's chrony metrics
+    when pScheduler reports none or "unknown" (it cannot run chronyc inside the container)."""
+    chrony = (host or {}).get("chrony") or {}
+    if ps and ps.get("source") not in (None, "", "unknown"):
+        return {**ps, "stratum": None, "source_from": "pscheduler"}
+    if chrony.get("reference"):
+        synced = ps["synchronized"] if ps else bool(chrony.get("synchronized"))
+        return {"synchronized": synced, "source": "chrony", "reference": chrony["reference"],
+                "stratum": chrony.get("stratum"), "source_from": "host"}
+    if ps:
+        return {**ps, "stratum": None, "source_from": "pscheduler"}
+    return None
 
 
 def psconfig_remotes():
@@ -294,7 +316,7 @@ def build():
     mine = resolve(fqdn)
     primary = next((i for i in ifaces if mine & set(i["ipv4"] + i["ipv6"])), ifaces[0] if ifaces else None)
     host, tls = split_tls(host_view(textfile_samples()))
-    clock = pscheduler_clock()
+    clock = clock_info(pscheduler_clock(), host)
     remotes = psconfig_remotes()
     units = unit_states()
     cpu = cpu_info()
