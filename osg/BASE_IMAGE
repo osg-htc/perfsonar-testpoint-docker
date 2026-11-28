@@ -1,0 +1,4 @@
+# Upstream perfSONAR testpoint image the OSG image is built FROM, pinned by digest.
+# build-osg-image.yml reads the first non-comment line. Bump it deliberately (new
+# upstream release); the weekly rebuild applies apt updates on top of it.
+ghcr.io/perfsonar/testpoint:5.2.7-systemd@sha256:dd375498df18a2c7ab86f04012b096db89ed0a8b1605626a7c61bcbe8713259b

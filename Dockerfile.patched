@@ -1,13 +1,19 @@
 # syntax=docker/dockerfile:1.7
 #
-# Uses a standard ARG + FROM. Workflow will pass BASE_IMAGE=local/perfsonar-testpoint:<meta>
-# Cache busting via PATCH_REV.
+# OSG layer on top of an upstream perfSONAR testpoint image.
+#   build-osg-image.yml:     BASE_IMAGE = the upstream image pinned by digest
+#                            (osg/BASE_IMAGE), multi-arch, weekly refresh.
+#   build-patched-image.yml: BASE_IMAGE = local/perfsonar-testpoint:<meta>, built
+#                            from upstream source (fallback for unpublished refs).
+# PATCH_REV busts the cache. APT_UPGRADE=true applies pending Ubuntu and perfSONAR
+# updates, so a rebuild picks up security fixes even when the base is old.
 
 ARG BASE_IMAGE
 ARG PATCH_REV=1
 FROM ${BASE_IMAGE}
 
 ARG PATCH_REV
+ARG APT_UPGRADE=true
 ENV PATCH_REV=${PATCH_REV}
 
 # OSG additions (see osg/):
@@ -36,9 +42,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     set -eux; \
     echo "Patch revision: ${PATCH_REV}"; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    APT_OPTS='-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold'; \
+    if [ "${APT_UPGRADE}" = true ]; then \
+      apt-get update --error-on=any; \
+      apt-get $APT_OPTS upgrade; \
+    fi; \
     if ! command -v apache2ctl >/dev/null 2>&1; then \
-      apt-get update; \
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends apache2; \
+      [ "${APT_UPGRADE}" = true ] || apt-get update; \
+      apt-get $APT_OPTS install --no-install-recommends apache2; \
     fi; \
     a2enmod proxy proxy_http || true; \
     CONF=/etc/apache2/sites-available/default-ssl.conf; \
