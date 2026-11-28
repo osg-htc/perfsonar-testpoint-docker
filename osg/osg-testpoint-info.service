@@ -1,0 +1,8 @@
+[Unit]
+Description=OSG: write /osg/testpoint.json (testpoint metadata)
+After=osg-container-setup.service apache2.service perfsonar-lsregistrationdaemon.service psconfig-pscheduler-agent.service pscheduler-scheduler.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/osg-testpoint-info
+Nice=10

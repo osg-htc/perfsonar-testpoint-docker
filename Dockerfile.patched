@@ -15,7 +15,7 @@ FROM ${BASE_IMAGE}
 ARG PATCH_REV
 ARG APT_UPGRADE=true
 # What this OSG layer provides (also the org.osg-htc.testpoint.features label).
-ARG OSG_FEATURES="exporter-acl instance-secrets tls-auto state-dirs textfile"
+ARG OSG_FEATURES="exporter-acl instance-secrets tls-auto state-dirs textfile metadata"
 ENV PATCH_REV=${PATCH_REV}
 
 # OSG additions (see osg/):
@@ -34,6 +34,10 @@ ENV PATCH_REV=${PATCH_REV}
 #    collector directory /var/lib/prometheus/node-exporter (hosts may bind-mount a
 #    host directory there for host metrics), cpufreq collector off. Installed at
 #    the end of the RUN step, after any perfSONAR package upgrade.
+#  - osg-testpoint-info (+ .service, .timer, Apache .conf): https://<host>/osg/testpoint.json,
+#    a versioned description of the testpoint (site, administrator, location, interfaces,
+#    pSConfig remotes, clock, services, OSG build, host metrics, and a toolkit-summary-shaped
+#    block with correct values), refreshed every 10 minutes, behind the exporter allow-list.
 #  - Apache logrotate uses copytruncate: the image's policy-rc.d refuses the stock
 #    postrotate reload, so Apache kept writing to access.log.1 and filled /var.
 COPY osg/osg-exporter-acl.conf /etc/apache2/conf-available/osg-exporter-acl.conf
@@ -44,6 +48,10 @@ COPY osg/osg-container-setup /usr/local/sbin/osg-container-setup
 COPY osg/osg-container-setup.service /etc/systemd/system/osg-container-setup.service
 COPY osg/tls.conf /etc/apache2/osg/tls.conf
 COPY osg/node_exporter.defaults /usr/local/share/osg-testpoint/node_exporter.defaults
+COPY osg/osg-testpoint-info /usr/local/sbin/osg-testpoint-info
+COPY osg/osg-testpoint-info.service /etc/systemd/system/osg-testpoint-info.service
+COPY osg/osg-testpoint-info.timer /etc/systemd/system/osg-testpoint-info.timer
+COPY osg/osg-testpoint-info.conf /etc/apache2/conf-available/osg-testpoint-info.conf
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -66,7 +74,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     grep -q 'Include /etc/apache2/osg/tls.conf' "$CONF"; \
     if grep -nE '^[[:space:]]*SSLCertificate(Key)?File' "$CONF"; then echo 'ERROR: certificate lines left in default-ssl.conf' >&2; exit 1; fi; \
     a2enconf osg-exporter-acl; \
-    chmod 0755 /usr/local/sbin/osg-instance-secrets /usr/local/sbin/osg-container-setup; \
+    a2enconf osg-testpoint-info; \
+    install -d -m 0755 /var/lib/osg-testpoint; \
+    chmod 0755 /usr/local/sbin/osg-instance-secrets /usr/local/sbin/osg-container-setup /usr/local/sbin/osg-testpoint-info; \
+    chmod 0644 /etc/systemd/system/osg-testpoint-info.service /etc/systemd/system/osg-testpoint-info.timer \
+      /etc/apache2/conf-available/osg-testpoint-info.conf; \
+    mkdir -p /etc/systemd/system/timers.target.wants; \
+    ln -sf /etc/systemd/system/osg-testpoint-info.timer /etc/systemd/system/timers.target.wants/osg-testpoint-info.timer; \
     chmod 0644 /etc/apache2/osg/exporter-allow.conf /etc/apache2/osg/tls.conf \
       /etc/systemd/system/osg-instance-secrets.service /etc/systemd/system/osg-container-setup.service; \
     mkdir -p /etc/systemd/system/multi-user.target.wants; \
