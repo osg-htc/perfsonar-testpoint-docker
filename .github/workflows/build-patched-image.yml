@@ -4,7 +4,7 @@ name: Build and push patched perfSONAR Testpoint (minimal, single-arch)
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: "Upstream tag to build from (e.g. v5.2.4 or 5.2.4). Blank = default branch."
+        description: "Upstream tag or branch to build from (e.g. v5.2.6, or branch 5.2.7). Blank = default branch."
         required: false
         default: "v5.2.4"
       variant:
@@ -19,6 +19,11 @@ name: Build and push patched perfSONAR Testpoint (minimal, single-arch)
         description: "Optional extra tag to also publish (e.g. production, test, or none)"
         required: false
         default: "none"
+      push_latest:
+        description: "Also move the 'latest' tag (set false for trial builds)"
+        required: false
+        type: boolean
+        default: true
 
 env:
   REGISTRY: hub.opensciencegrid.org
@@ -49,17 +54,22 @@ jobs:
             echo "resolved=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          KIND=tag
           if git ls-remote --tags "$REPO" | grep -q "refs/tags/${INPUT}$"; then
             RES="$INPUT"
           elif [[ "$INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-systemd)?$ ]] && \
                git ls-remote --tags "$REPO" | grep -q "refs/tags/v${INPUT}$"; then
             RES="v${INPUT}"
+          elif git ls-remote --heads "$REPO" | grep -q "refs/heads/${INPUT}$"; then
+            RES="$INPUT"
+            KIND=branch
           else
-            echo "ERROR: Upstream tag '${INPUT}' not found (exact or v-prefixed)." >&2
+            echo "ERROR: Upstream tag or branch '${INPUT}' not found (tags exact or v-prefixed)." >&2
             git ls-remote --tags "$REPO" | awk -F/ '{print $NF}' | tail -n 20 >&2
             exit 1
           fi
           echo "resolved=$RES" >> "$GITHUB_OUTPUT"
+          echo "kind=$KIND" >> "$GITHUB_OUTPUT"
           echo "Resolved upstream tag: $RES"
 
       - name: Clone upstream source
@@ -73,8 +83,13 @@ jobs:
           else
             git init upstream
             git -C upstream remote add origin "$REPO"
-            git -C upstream fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
-            git -C upstream checkout -q "tags/$TAG"
+            if [ '${{ steps.resolve_tag.outputs.kind }}' = branch ]; then
+              git -C upstream fetch --depth=1 origin "refs/heads/$TAG"
+              git -C upstream checkout -q FETCH_HEAD
+            else
+              git -C upstream fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+              git -C upstream checkout -q "tags/$TAG"
+            fi
           fi
           git -C upstream rev-parse --short HEAD
 
@@ -170,15 +185,17 @@ jobs:
           META='${{ steps.meta.outputs.meta }}'
           FINAL='${{ steps.final.outputs.version }}'
           EXTRA_TAG=""
+          if [ "${{ github.event.inputs.push_latest }}" != "false" ]; then
+            EXTRA_TAG="-t ${REGISTRY}/${IMAGE_REPO}:latest"
+          fi
           if [ "${{ github.event.inputs.env_tag }}" != "" ] && [ "${{ github.event.inputs.env_tag }}" != "none" ]; then
-            EXTRA_TAG="-t ${REGISTRY}/${IMAGE_REPO}:${{ github.event.inputs.env_tag }}"
+            EXTRA_TAG="${EXTRA_TAG} -t ${REGISTRY}/${IMAGE_REPO}:${{ github.event.inputs.env_tag }}"
           fi
           docker build \
             --build-arg BASE_IMAGE="local/perfsonar-testpoint:${META}" \
             --build-arg PATCH_REV="${{ github.run_number }}" \
             -f Dockerfile.patched \
             -t "${REGISTRY}/${IMAGE_REPO}:${FINAL}" \
-            -t "${REGISTRY}/${IMAGE_REPO}:latest" \
             ${EXTRA_TAG} \
             .
 
@@ -195,7 +212,9 @@ jobs:
           set -eux
           FINAL='${{ steps.final.outputs.version }}'
           docker push "${REGISTRY}/${IMAGE_REPO}:${FINAL}"
-          docker push "${REGISTRY}/${IMAGE_REPO}:latest"
+          if [ "${{ github.event.inputs.push_latest }}" != "false" ]; then
+            docker push "${REGISTRY}/${IMAGE_REPO}:latest"
+          fi
           if [ "${{ github.event.inputs.env_tag }}" != "" ] && [ "${{ github.event.inputs.env_tag }}" != "none" ]; then
             docker push "${REGISTRY}/${IMAGE_REPO}:${{ github.event.inputs.env_tag }}"
           fi
@@ -203,5 +222,5 @@ jobs:
       - name: Summary
         shell: bash
         run: |
-          echo "Upstream tag:   '${{ steps.resolve_tag.outputs.resolved }}'"
-          echo "Published tags: '${{ steps.final.outputs.version }}', 'latest'${{ github.event.inputs.env_tag != '' && github.event.inputs.env_tag != 'none' && format(', {0}', github.event.inputs.env_tag) || '' }}"
+          echo "Upstream ref:   '${{ steps.resolve_tag.outputs.resolved }}' (${{ steps.resolve_tag.outputs.kind }})"
+          echo "Published tags: '${{ steps.final.outputs.version }}'${{ github.event.inputs.push_latest != 'false' && ', latest' || '' }}${{ github.event.inputs.env_tag != '' && github.event.inputs.env_tag != 'none' && format(', {0}', github.event.inputs.env_tag) || '' }}"
