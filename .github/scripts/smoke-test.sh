@@ -127,8 +127,16 @@ unit_ok() {
     grep -qx 'Type=oneshot' <<<"$props" && grep -qx 'Result=success' <<<"$props" \
         && ! grep -qx 'ExecMainStartTimestampMonotonic=0' <<<"$props"
 }
+# pScheduler daemons exit once on a warm boot and systemd restarts them, so a
+# unit may be briefly between runs: give each up to 30 s.
+# shellcheck disable=SC2317  # called through check()
+unit_settles() {
+    local _
+    for _ in $(seq 1 30); do unit_ok "$1" && return 0; sleep 1; done
+    return 1
+}
 for u in osg-instance-secrets osg-container-setup apache2 postgresql pscheduler-scheduler pscheduler-runner pscheduler-archiver pscheduler-ticker; do
-    check "unit $u active (or oneshot done)" unit_ok "$u"
+    check "unit $u active (or oneshot done)" unit_settles "$u"
 done
 
 check "snakeoil key differs from the image's" [ "$(live_hash /etc/ssl/private/ssl-cert-snakeoil.key)" != "$SNAKEOIL_IMG" ]
