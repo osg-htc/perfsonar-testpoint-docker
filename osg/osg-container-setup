@@ -21,6 +21,13 @@
 #    (/var/lib/perfsonar/lsregistrationdaemon: LS client UUID and record keys;
 #    /var/lib/perfsonar/psconfig: pSConfig agent state). A new host directory is
 #    owned by root; the daemons run as perfsonar.
+#
+# 3. Metrics. Writes osg-container.prom into node_exporter's textfile
+#    directory (/var/lib/prometheus/node-exporter; hosts may bind-mount a host
+#    directory there so host scripts can add their own .prom files): the image
+#    build (perfSONAR version, OSG build, features) and which certificate
+#    Apache was pointed at. Certificate expiry is left to the host, which sees
+#    renewals; this file is only rewritten at container start.
 
 set -uo pipefail
 
@@ -28,6 +35,10 @@ LIVE=/etc/letsencrypt/live
 TLS_CONF=/etc/apache2/osg/tls.conf
 SNAKEOIL_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
 SNAKEOIL_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
+TEXTFILE_DIR=/var/lib/prometheus/node-exporter
+RELEASE_FILE=/etc/osg-testpoint/release
+TLS_SOURCE=snakeoil
+TLS_NAME=""
 
 log() { echo "osg-container-setup: $*"; }
 
@@ -85,6 +96,8 @@ dir=$(pick_cert_dir)
 if [ -n "$dir" ]; then
     if usable_pair "$dir/fullchain.pem" "$dir/privkey.pem"; then
         write_tls_conf "$dir/fullchain.pem" "$dir/privkey.pem"
+        TLS_SOURCE=letsencrypt
+        TLS_NAME=$(basename "$dir")
         end=$(openssl x509 -in "$dir/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2)
         log "TLS: using $dir/fullchain.pem (expires $end)"
         openssl x509 -in "$dir/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1 || \
@@ -105,5 +118,37 @@ for d in /var/lib/perfsonar/lsregistrationdaemon /var/lib/perfsonar/psconfig; do
         chown -R perfsonar:perfsonar "$d" && log "state: $d owned by perfsonar"
     fi
 done
+
+# --- 3. Metrics (node_exporter textfile collector) -------------------------
+
+# Prometheus label value escaping: backslash, double quote, newline.
+esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '; }
+
+write_metrics() {
+    local psv build features tmp
+    mkdir -p "$TEXTFILE_DIR" || return 1
+    psv=$(dpkg-query -W -f='${Version}' perfsonar-testpoint 2>/dev/null || echo unknown)
+    build=""; features=""
+    if [ -r "$RELEASE_FILE" ]; then
+        build=$(sed -n 's/^OSG_BUILD=//p' "$RELEASE_FILE")
+        features=$(sed -n 's/^OSG_FEATURES=//p' "$RELEASE_FILE")
+    fi
+    tmp=$(mktemp "$TEXTFILE_DIR/.osg-container.prom.XXXXXX") || return 1
+    {
+        echo "# HELP perfsonar_tp_image_build_info OSG testpoint image build running in this container."
+        echo "# TYPE perfsonar_tp_image_build_info gauge"
+        printf 'perfsonar_tp_image_build_info{perfsonar_version="%s",osg_build="%s",features="%s"} 1\n' \
+            "$(esc "$psv")" "$(esc "$build")" "$(esc "$features")"
+        echo "# HELP perfsonar_tp_container_setup_timestamp_seconds When osg-container-setup last ran (container start)."
+        echo "# TYPE perfsonar_tp_container_setup_timestamp_seconds gauge"
+        echo "perfsonar_tp_container_setup_timestamp_seconds $(date +%s)"
+        echo "# HELP perfsonar_tp_tls_info Certificate Apache was pointed at when the container started (source letsencrypt or snakeoil)."
+        echo "# TYPE perfsonar_tp_tls_info gauge"
+        printf 'perfsonar_tp_tls_info{source="%s",name="%s"} 1\n' "$TLS_SOURCE" "$(esc "$TLS_NAME")"
+    } > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$TEXTFILE_DIR/osg-container.prom"
+}
+write_metrics || log "WARNING: could not write $TEXTFILE_DIR/osg-container.prom"
 
 exit 0

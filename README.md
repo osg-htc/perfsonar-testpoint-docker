@@ -10,7 +10,8 @@ The OSG image is the upstream systemd testpoint with a small layer on top (`Dock
 - **Persisted state.** Hosts may bind-mount `/var/lib/perfsonar/lsregistrationdaemon` (LS client UUID and record keys) and `/var/lib/perfsonar/psconfig`; the setup unit gives them to the `perfsonar` user.
 - **Logs.** Apache's logrotate uses `copytruncate` (the image's `policy-rc.d` blocks the usual reload).
 - **No port 80.** Apache listens on 443 only.
-- **Detection.** The label `org.osg-htc.testpoint.features` lists these features (`exporter-acl instance-secrets tls-auto state-dirs`) for deployment scripts.
+- **Metrics.** node_exporter's systemd collector matches this container's unit names (`apache2`, `owamp-server`, `twamp-server`, `postgresql@<ver>-main`, `pscheduler-*`, `psconfig-*`, `osg-*`), and its textfile collector reads `/var/lib/prometheus/node-exporter`. At start the container writes `osg-container.prom` there: `perfsonar_tp_image_build_info{perfsonar_version,osg_build,features}` and `perfsonar_tp_tls_info{source,name}` (Let's Encrypt or snakeoil). Hosts can bind-mount a directory there (read-write) and drop their own `.prom` files in it; the OSG install scripts use it for time sync, image digest, update and health-monitor results, and certificate expiry. All of it appears under `/node_exporter/metrics`, behind the exporter ACL.
+- **Detection.** The label `org.osg-htc.testpoint.features` lists these features (`exporter-acl instance-secrets tls-auto state-dirs textfile`) for deployment scripts.
 
 ### Tags and releases
 
@@ -22,7 +23,7 @@ The OSG image is the upstream systemd testpoint with a small layer on top (`Dock
 
 Release flow:
 
-1. **Build.** `build-osg-image.yml` builds the OSG layer for amd64 and arm64 on the upstream image pinned by digest in `osg/BASE_IMAGE`, applies pending apt updates, and runs `.github/scripts/smoke-test.sh` on each architecture: systemd healthy, per-instance secrets replaced, no port 80, `/pscheduler/` answering, exporters open to loopback and an allowed client and 403 to anyone else, `pscheduler troubleshoot` passing. It then publishes `X.Y.Z-osgN` and `test`. It runs every Monday (security refresh) and on demand; it publishes only when the content changed (base digest, OSG layer or installed packages), and pull requests that touch the layer get the build and smoke test without publishing.
+1. **Build.** `build-osg-image.yml` builds the OSG layer for amd64 and arm64 on the upstream image pinned by digest in `osg/BASE_IMAGE`, applies pending apt updates, and runs `.github/scripts/smoke-test.sh` on each architecture: systemd healthy, per-instance secrets replaced, no port 80, `/pscheduler/` answering, node_exporter seeing the container's units and a host textfile directory, exporters open to loopback and an allowed client and 403 to anyone else, `pscheduler troubleshoot` passing. It then publishes `X.Y.Z-osgN` and `test`. It runs every Monday (security refresh) and on demand; it publishes only when the content changed (base digest, OSG layer or installed packages), and pull requests that touch the layer get the build and smoke test without publishing.
 2. **Soak.** Run a canary host on `:test` for a day or so.
 3. **Promote.** Run `promote-tag.yml` with source `X.Y.Z-osgN`, the index digest from the build summary as `expected_digest`, target `production` and additional tag `latest`. It resolves the source once and points every target at that digest.
 

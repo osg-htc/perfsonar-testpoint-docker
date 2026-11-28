@@ -177,6 +177,7 @@ jobs:
           [ -f osg/osg-container-setup ] || { echo "Missing osg/osg-container-setup"; exit 1; }
           [ -f osg/osg-container-setup.service ] || { echo "Missing osg/osg-container-setup.service"; exit 1; }
           [ -f osg/tls.conf ] || { echo "Missing osg/tls.conf"; exit 1; }
+          [ -f osg/node_exporter.defaults ] || { echo "Missing osg/node_exporter.defaults"; exit 1; }
 
       - name: Build patched image (single-arch, classic docker)
         shell: bash

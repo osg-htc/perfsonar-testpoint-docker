@@ -1,0 +1,18 @@
+# node_exporter options for the OSG perfSONAR testpoint image
+# (installed as /etc/default/node_exporter; read by node_exporter.service).
+#
+# Differences from the perfSONAR package's file:
+#   - --collector.systemd.unit-include matches the unit names in this Ubuntu
+#     container: apache2, owamp-server, twamp-server, postgresql@<ver>-main
+#     (the package's list is for EL toolkits: httpd, owamp, postgresql), plus
+#     the osg-* setup units.
+#   - --collector.textfile.directory: .prom files written by osg-container-setup
+#     and, when the host bind-mounts a directory here, by host scripts (time
+#     sync, image digest, auto-update and health-monitor results, certificates).
+#   - --no-collector.cpufreq: procfs cpufreq panics on hosts with offline CPUs
+#     (prometheus/procfs#537).
+# "[.]service" rather than "\.service": systemd's EnvironmentFile parsing drops
+# the backslash.
+#
+# Hosts may still bind-mount their own file over this one.
+NODE_EXPORTER_OPTS="--web.listen-address localhost:9100 --no-collector.cpufreq --collector.textfile.directory=/var/lib/prometheus/node-exporter --collector.netdev.address-info --collector.sysctl --collector.sysctl.include=net.core.rmem_max --collector.sysctl.include=net.core.rmem_default --collector.sysctl.include=net.core.wmem_max --collector.sysctl.include=net.core.wmem_default --collector.sysctl.include=net.ipv4.tcp_rmem:min,default,max --collector.sysctl.include=net.ipv4.tcp_wmem:min,default,max --collector.sysctl.include=net.ipv4.tcp_no_metrics_save --collector.sysctl.include=net.ipv4.tcp_mtu_probing --collector.sysctl.include-info=net.core.default_qdisc --collector.sysctl.include-info=net.ipv4.tcp_congestion_control --collector.sysctl.include-info=net.ipv4.tcp_available_congestion_control --collector.sysctl.include-info=net.ipv4.tcp_allowed_congestion_control --collector.sysctl.include=net.ipv4.conf.all.arp_ignore --collector.sysctl.include=net.ipv4.conf.all.arp_announce --collector.sysctl.include=net.ipv4.conf.default.arp_filter --collector.sysctl.include=net.ipv4.conf.all.arp_filter --collector.sysctl.include=net.core.netdev_max_backlog --collector.systemd --collector.systemd.unit-include=^(apache2|httpd|node_exporter|owamp-server|twamp-server|owamp|perfsonar-.+|postgresql|postgresql@.+|pscheduler-.+|psconfig-.+|osg-.+)[.]service"

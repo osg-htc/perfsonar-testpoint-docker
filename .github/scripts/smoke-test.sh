@@ -14,6 +14,10 @@
 #   - the exporters answer on loopback, answer an allowed client and refuse
 #     (403) a client that is not on the allow-list; the allow-list is a
 #     bind-mounted site file, so the site override path is tested too
+#   - node_exporter: the unit filter sees this container's units (apache2,
+#     twamp-server, postgresql@...), and the textfile collector reads a
+#     bind-mounted host directory (a host .prom file shows up in /node_exporter,
+#     and the image's own osg-container.prom lands in the host directory)
 #   - pscheduler troubleshoot --quick passes
 #
 # Needs root podman (sudo on GitHub runners). Uses no host ports. The image
@@ -45,12 +49,12 @@ check() { local d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 # shellcheck disable=SC2317  # called from the EXIT trap
 cleanup() {
     if [ "${SMOKE_KEEP:-0}" = 1 ]; then
-        log "SMOKE_KEEP=1: leaving container $ID and network $NET"
+        log "SMOKE_KEEP=1: leaving container $ID, network $NET and $TMP"
     else
         podman rm -f -v "$ID" >/dev/null 2>&1 || true
         podman network rm -f "$NET" >/dev/null 2>&1 || true
+        rm -rf "$TMP"
     fi
-    rm -rf "$TMP"
 }
 trap cleanup EXIT
 
@@ -73,7 +77,7 @@ http_code() {  # http_code CLIENT_IP PATH
 log "Image: $IMG"
 FEATURES=$(podman image inspect --format '{{ index .Labels "org.osg-htc.testpoint.features" }}' "$IMG")
 log "Feature label: $FEATURES"
-for f in exporter-acl instance-secrets tls-auto state-dirs; do
+for f in exporter-acl instance-secrets tls-auto state-dirs textfile; do
     check "feature label has $f" grep -qw -- "$f" <<<"$FEATURES"
 done
 
@@ -82,6 +86,10 @@ DBPW_IMG=$(image_hash /etc/pscheduler/database/database-password)
 
 printf 'Require ip %s\n' "$ALLOWED_IP" > "$TMP/exporter-allow.conf"
 chmod 0644 "$TMP/exporter-allow.conf"
+# Host textfile directory, as install-systemd-units.sh mounts it.
+mkdir -m 0755 "$TMP/textfile"
+printf '# TYPE perfsonar_tp_smoke_host_metric gauge\nperfsonar_tp_smoke_host_metric 42\n' > "$TMP/textfile/host.prom"
+chmod 0644 "$TMP/textfile/host.prom"
 
 podman network create --subnet "$SUBNET.0/24" "$NET" >/dev/null
 podman run -d --name "$ID" \
@@ -91,6 +99,7 @@ podman run -d --name "$ID" \
     --shm-size=512m --pids-limit=8192 \
     -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
     -v "$TMP/exporter-allow.conf:/etc/apache2/osg/exporter-allow.conf:ro,Z" \
+    -v "$TMP/textfile:/var/lib/prometheus/node-exporter:z" \
     "$IMG" >/dev/null
 log "Started container $ID at $TP_IP; waiting up to ${TIMEOUT}s for systemd"
 
@@ -118,13 +127,21 @@ unit_ok() {
     grep -qx 'Type=oneshot' <<<"$props" && grep -qx 'Result=success' <<<"$props" \
         && ! grep -qx 'ExecMainStartTimestampMonotonic=0' <<<"$props"
 }
+# pScheduler daemons exit once on a warm boot and systemd restarts them, so a
+# unit may be briefly between runs: give each up to 30 s.
+# shellcheck disable=SC2317  # called through check()
+unit_settles() {
+    local _
+    for _ in $(seq 1 30); do unit_ok "$1" && return 0; sleep 1; done
+    return 1
+}
 for u in osg-instance-secrets osg-container-setup apache2 postgresql pscheduler-scheduler pscheduler-runner pscheduler-archiver pscheduler-ticker; do
-    check "unit $u active (or oneshot done)" unit_ok "$u"
+    check "unit $u active (or oneshot done)" unit_settles "$u"
 done
 
 check "snakeoil key differs from the image's" [ "$(live_hash /etc/ssl/private/ssl-cert-snakeoil.key)" != "$SNAKEOIL_IMG" ]
 check "pScheduler DB password differs from the image's" [ "$(live_hash /etc/pscheduler/database/database-password)" != "$DBPW_IMG" ]
-check "apache2ctl -t" in_tp apache2ctl -t
+check "apache2ctl -t" in_tp sh -c 'apache2ctl -t 2>/dev/null'
 if in_tp sh -c 'ss -Hltn "sport = :80"' | grep -q .; then fail "something listens on port 80"; else pass "nothing on port 80"; fi
 
 # Apache may come up a little after systemd reports running.
@@ -143,6 +160,19 @@ for p in /node_exporter /perfsonar_host_exporter/ /metrics; do
     expect 200 "$(http_code "$ALLOWED_IP" "$p")" "$p from allowed $ALLOWED_IP"
     expect 403 "$(http_code "$DENIED_IP" "$p")" "$p from other $DENIED_IP"
 done
+
+# node_exporter metrics through Apache, as central monitoring scrapes them
+# (/node_exporter itself is node_exporter's landing page).
+in_tp curl -sk --max-time 30 https://localhost/node_exporter/metrics > "$TMP/node.txt" 2>/dev/null || true
+for u in apache2 twamp-server owamp-server pscheduler-scheduler; do
+    check "node_exporter sees $u.service" grep -q "^node_systemd_unit_state{name=\"$u.service\",state=\"active\"[^}]*} 1" "$TMP/node.txt"
+done
+check "node_exporter sees postgresql@*.service" grep -q '^node_systemd_unit_state{name="postgresql@[^"]*.service",state="active"[^}]*} 1' "$TMP/node.txt"
+check "textfile collector has no errors" grep -qx 'node_textfile_scrape_error 0' "$TMP/node.txt"
+check "host .prom file reaches /node_exporter" grep -qx 'perfsonar_tp_smoke_host_metric 42' "$TMP/node.txt"
+check "image build info in /node_exporter" grep -q '^perfsonar_tp_image_build_info{.*features="[^"]*textfile' "$TMP/node.txt"
+check "TLS info in /node_exporter (snakeoil)" grep -q '^perfsonar_tp_tls_info{.*source="snakeoil"' "$TMP/node.txt"
+check "osg-container.prom written to the host directory" test -s "$TMP/textfile/osg-container.prom"
 
 if in_tp timeout 180 pscheduler troubleshoot --quick >"$TMP/troubleshoot.log" 2>&1; then
     pass "pscheduler troubleshoot --quick"
