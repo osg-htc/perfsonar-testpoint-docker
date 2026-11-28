@@ -14,6 +14,8 @@ FROM ${BASE_IMAGE}
 
 ARG PATCH_REV
 ARG APT_UPGRADE=true
+# What this OSG layer provides (also the org.osg-htc.testpoint.features label).
+ARG OSG_FEATURES="exporter-acl instance-secrets tls-auto state-dirs textfile"
 ENV PATCH_REV=${PATCH_REV}
 
 # OSG additions (see osg/):
@@ -28,6 +30,10 @@ ENV PATCH_REV=${PATCH_REV}
 #    certificate (/etc/letsencrypt/live) through /etc/apache2/osg/tls.conf, which
 #    default-ssl.conf includes, and fixes ownership of persisted state directories.
 #    Hosts therefore need not mount or patch default-ssl.conf or /var/www/html.
+#  - node_exporter.defaults: unit filter for this container's unit names, textfile
+#    collector directory /var/lib/prometheus/node-exporter (hosts may bind-mount a
+#    host directory there for host metrics), cpufreq collector off. Installed at
+#    the end of the RUN step, after any perfSONAR package upgrade.
 #  - Apache logrotate uses copytruncate: the image's policy-rc.d refuses the stock
 #    postrotate reload, so Apache kept writing to access.log.1 and filled /var.
 COPY osg/osg-exporter-acl.conf /etc/apache2/conf-available/osg-exporter-acl.conf
@@ -37,6 +43,7 @@ COPY osg/osg-instance-secrets.service /etc/systemd/system/osg-instance-secrets.s
 COPY osg/osg-container-setup /usr/local/sbin/osg-container-setup
 COPY osg/osg-container-setup.service /etc/systemd/system/osg-container-setup.service
 COPY osg/tls.conf /etc/apache2/osg/tls.conf
+COPY osg/node_exporter.defaults /usr/local/share/osg-testpoint/node_exporter.defaults
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -95,12 +102,17 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     a2ensite default-ssl >/dev/null 2>&1 || true; \
     grep -q '^ServerName ' /etc/apache2/apache2.conf || echo 'ServerName localhost' >> /etc/apache2/apache2.conf; \
     apache2ctl -t; \
+    install -m 0644 /usr/local/share/osg-testpoint/node_exporter.defaults /etc/default/node_exporter; \
+    install -d -m 0755 /var/lib/prometheus/node-exporter; \
+    mkdir -p /etc/osg-testpoint; \
+    printf 'OSG_BUILD=%s\nOSG_FEATURES=%s\n' "${PATCH_REV}" "${OSG_FEATURES}" > /etc/osg-testpoint/release; \
+    chmod 0644 /etc/osg-testpoint/release; \
     echo '--- ACTIVE LISTENERS (grep) ---'; \
     grep -R "^[[:space:]]*Listen" /etc/apache2 || true
 
 # What this OSG layer provides, for deployment scripts to detect
 # (podman image inspect --format '{{ index .Labels "org.osg-htc.testpoint.features" }}').
-LABEL org.osg-htc.testpoint.features="exporter-acl instance-secrets tls-auto state-dirs"
+LABEL org.osg-htc.testpoint.features="${OSG_FEATURES}"
 
 HEALTHCHECK --interval=60s --timeout=30s --start-period=120s --retries=3 \
   CMD pscheduler troubleshoot --quick >/dev/null 2>&1 || exit 1
