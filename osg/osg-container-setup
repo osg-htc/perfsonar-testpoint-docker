@@ -1,0 +1,109 @@
+#!/bin/bash
+#
+# osg-container-setup: per-start settings that depend on what the host mounts.
+# Runs at every container start (systemd oneshot, before Apache and the
+# perfSONAR daemons). It never stops the container from starting: on any
+# problem it falls back to the image defaults and logs a warning.
+#
+# 1. TLS certificate. If a Let's Encrypt certificate is mounted under
+#    /etc/letsencrypt/live, Apache uses it; otherwise it uses the snakeoil
+#    certificate (made per container by osg-instance-secrets). The choice is
+#    written to /etc/apache2/osg/tls.conf, which default-ssl.conf includes, so
+#    hosts no longer need to mount and patch their own default-ssl.conf.
+#    Which certificate:
+#      - SERVER_FQDN from the container environment, if set;
+#      - else the one named after the host name;
+#      - else the only certificate present.
+#    Renewed certificates are picked up by an Apache reload (the host's
+#    certbot timer does this after a renewal).
+#
+# 2. State directories that hosts may persist with bind mounts
+#    (/var/lib/perfsonar/lsregistrationdaemon: LS client UUID and record keys;
+#    /var/lib/perfsonar/psconfig: pSConfig agent state). A new host directory is
+#    owned by root; the daemons run as perfsonar.
+
+set -uo pipefail
+
+LIVE=/etc/letsencrypt/live
+TLS_CONF=/etc/apache2/osg/tls.conf
+SNAKEOIL_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
+SNAKEOIL_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
+
+log() { echo "osg-container-setup: $*"; }
+
+# --- 1. TLS certificate -----------------------------------------------------
+
+# Print the directory of the certificate to use, or nothing.
+pick_cert_dir() {
+    local fqdn host dirs
+    [ -d "$LIVE" ] || return 0
+
+    fqdn=$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | sed -n 's/^SERVER_FQDN=//p' | head -n1)
+    if [ -n "$fqdn" ]; then
+        if [ -s "$LIVE/$fqdn/fullchain.pem" ]; then
+            echo "$LIVE/$fqdn"; return 0
+        fi
+        log "WARNING: SERVER_FQDN=$fqdn but $LIVE/$fqdn/fullchain.pem does not exist" >&2
+    fi
+
+    host=$(hostname -f 2>/dev/null || hostname)
+    if [ -n "$host" ] && [ -s "$LIVE/$host/fullchain.pem" ]; then
+        echo "$LIVE/$host"; return 0
+    fi
+
+    mapfile -t dirs < <(find -L "$LIVE" -mindepth 2 -maxdepth 2 -name fullchain.pem -printf '%h\n' 2>/dev/null | sort)
+    if [ "${#dirs[@]}" -eq 1 ]; then
+        echo "${dirs[0]}"
+    elif [ "${#dirs[@]}" -gt 1 ]; then
+        log "WARNING: ${#dirs[@]} certificates in $LIVE and none is named $host; set SERVER_FQDN to choose one" >&2
+    fi
+}
+
+# Succeeds if cert and key exist and belong together.
+usable_pair() {
+    local cert=$1 key=$2 c k
+    [ -r "$cert" ] && [ -r "$key" ] || return 1
+    c=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null | sha256sum) || return 1
+    k=$(openssl pkey -in "$key" -pubout 2>/dev/null | sha256sum) || return 1
+    [ -n "$c" ] && [ "$c" = "$k" ]
+}
+
+write_tls_conf() {
+    local cert=$1 key=$2 tmp
+    mkdir -p "$(dirname "$TLS_CONF")"
+    tmp=$(mktemp "$TLS_CONF.XXXXXX")
+    {
+        echo "# Written by osg-container-setup at container start; do not edit."
+        echo "SSLCertificateFile    $cert"
+        echo "SSLCertificateKeyFile $key"
+    } > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$TLS_CONF"
+}
+
+dir=$(pick_cert_dir)
+if [ -n "$dir" ]; then
+    if usable_pair "$dir/fullchain.pem" "$dir/privkey.pem"; then
+        write_tls_conf "$dir/fullchain.pem" "$dir/privkey.pem"
+        end=$(openssl x509 -in "$dir/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2)
+        log "TLS: using $dir/fullchain.pem (expires $end)"
+        openssl x509 -in "$dir/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1 || \
+            log "WARNING: this certificate has expired; is certbot renewing it?"
+    else
+        write_tls_conf "$SNAKEOIL_CERT" "$SNAKEOIL_KEY"
+        log "WARNING: $dir has no readable matching fullchain.pem/privkey.pem; using the snakeoil certificate"
+    fi
+else
+    write_tls_conf "$SNAKEOIL_CERT" "$SNAKEOIL_KEY"
+    log "TLS: no Let's Encrypt certificate mounted; using the snakeoil certificate"
+fi
+
+# --- 2. Persisted state directories ----------------------------------------
+for d in /var/lib/perfsonar/lsregistrationdaemon /var/lib/perfsonar/psconfig; do
+    [ -d "$d" ] || continue
+    if [ -n "$(find "$d" ! -user perfsonar -print -quit 2>/dev/null)" ]; then
+        chown -R perfsonar:perfsonar "$d" && log "state: $d owned by perfsonar"
+    fi
+done
+
+exit 0

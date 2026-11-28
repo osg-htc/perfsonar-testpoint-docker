@@ -6,7 +6,11 @@ The OSG image is the upstream systemd testpoint with a small layer on top (`Dock
 
 - **Exporter access.** `/node_exporter`, `/perfsonar_host_exporter` and `/metrics` are restricted to loopback plus the networks in `/etc/apache2/osg/exporter-allow.conf` (default: AGLT2, where the OSG/WLCG central perfSONAR monitoring runs, and CERN). The rules are in `/etc/apache2/conf-enabled/osg-exporter-acl.conf`, so they apply even where a host-side `default-ssl.conf` is mounted. To use your own list, bind-mount a file of `Require ip ...` lines over `/etc/apache2/osg/exporter-allow.conf` and reload Apache. Everything else, including pScheduler, stays open.
 - **Per-instance secrets.** At container start, `osg-instance-secrets.service` gives each container its own pScheduler database password and snakeoil TLS key, replacing the ones generated when the image was built (which every pulled image shares). A recreated container gets new ones; a restarted container keeps its own.
+- **Certificates.** At every start, `osg-container-setup.service` points Apache at a Let's Encrypt certificate when `/etc/letsencrypt` is mounted (`SERVER_FQDN` if set, else the certificate named after the host, else the only one present), and at the snakeoil certificate otherwise. The choice is written to `/etc/apache2/osg/tls.conf`, which `default-ssl.conf` includes, so hosts need not mount or patch `default-ssl.conf` or `/var/www/html`. After a renewal, reload Apache (`podman exec perfsonar-testpoint systemctl reload apache2`).
+- **Persisted state.** Hosts may bind-mount `/var/lib/perfsonar/lsregistrationdaemon` (LS client UUID and record keys) and `/var/lib/perfsonar/psconfig`; the setup unit gives them to the `perfsonar` user.
+- **Logs.** Apache's logrotate uses `copytruncate` (the image's `policy-rc.d` blocks the usual reload).
 - **No port 80.** Apache listens on 443 only.
+- **Detection.** The label `org.osg-htc.testpoint.features` lists these features (`exporter-acl instance-secrets tls-auto state-dirs`) for deployment scripts.
 
 ## Upstream
 

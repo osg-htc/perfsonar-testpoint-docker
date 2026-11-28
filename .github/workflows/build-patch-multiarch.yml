@@ -129,6 +129,9 @@ jobs:
           [ -f osg/exporter-allow.conf ] || { echo "Missing osg/exporter-allow.conf"; exit 1; }
           [ -f osg/osg-instance-secrets ] || { echo "Missing osg/osg-instance-secrets"; exit 1; }
           [ -f osg/osg-instance-secrets.service ] || { echo "Missing osg/osg-instance-secrets.service"; exit 1; }
+          [ -f osg/osg-container-setup ] || { echo "Missing osg/osg-container-setup"; exit 1; }
+          [ -f osg/osg-container-setup.service ] || { echo "Missing osg/osg-container-setup.service"; exit 1; }
+          [ -f osg/tls.conf ] || { echo "Missing osg/tls.conf"; exit 1; }
 
       - name: Log into Harbor (target registry)
         uses: docker/login-action@v3

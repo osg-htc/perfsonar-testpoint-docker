@@ -18,10 +18,19 @@ ENV PATCH_REV=${PATCH_REV}
 #    default-ssl.conf.
 #  - osg-instance-secrets: per-container pScheduler DB password and snakeoil key,
 #    replacing the ones generated at build time (identical in every pulled image).
+#  - osg-container-setup: at every start, points Apache at a mounted Let's Encrypt
+#    certificate (/etc/letsencrypt/live) through /etc/apache2/osg/tls.conf, which
+#    default-ssl.conf includes, and fixes ownership of persisted state directories.
+#    Hosts therefore need not mount or patch default-ssl.conf or /var/www/html.
+#  - Apache logrotate uses copytruncate: the image's policy-rc.d refuses the stock
+#    postrotate reload, so Apache kept writing to access.log.1 and filled /var.
 COPY osg/osg-exporter-acl.conf /etc/apache2/conf-available/osg-exporter-acl.conf
 COPY osg/exporter-allow.conf /etc/apache2/osg/exporter-allow.conf
 COPY osg/osg-instance-secrets /usr/local/sbin/osg-instance-secrets
 COPY osg/osg-instance-secrets.service /etc/systemd/system/osg-instance-secrets.service
+COPY osg/osg-container-setup /usr/local/sbin/osg-container-setup
+COPY osg/osg-container-setup.service /etc/systemd/system/osg-container-setup.service
+COPY osg/tls.conf /etc/apache2/osg/tls.conf
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -34,11 +43,22 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     a2enmod proxy proxy_http || true; \
     CONF=/etc/apache2/sites-available/default-ssl.conf; \
     sed -i '/# BEGIN OSG restrictions/,/# END OSG restrictions/d' "$CONF"; \
+    sed -i -E 's|^([[:space:]]*)SSLCertificateFile[[:space:]]+/etc/ssl/certs/ssl-cert-snakeoil.pem|\1Include /etc/apache2/osg/tls.conf|; /^[[:space:]]*SSLCertificateKeyFile[[:space:]]+\/etc\/ssl\/private\/ssl-cert-snakeoil.key/d' "$CONF"; \
+    grep -q 'Include /etc/apache2/osg/tls.conf' "$CONF"; \
+    if grep -nE '^[[:space:]]*SSLCertificate(Key)?File' "$CONF"; then echo 'ERROR: certificate lines left in default-ssl.conf' >&2; exit 1; fi; \
     a2enconf osg-exporter-acl; \
-    chmod 0755 /usr/local/sbin/osg-instance-secrets; \
-    chmod 0644 /etc/apache2/osg/exporter-allow.conf /etc/systemd/system/osg-instance-secrets.service; \
+    chmod 0755 /usr/local/sbin/osg-instance-secrets /usr/local/sbin/osg-container-setup; \
+    chmod 0644 /etc/apache2/osg/exporter-allow.conf /etc/apache2/osg/tls.conf \
+      /etc/systemd/system/osg-instance-secrets.service /etc/systemd/system/osg-container-setup.service; \
     mkdir -p /etc/systemd/system/multi-user.target.wants; \
-    ln -sf /etc/systemd/system/osg-instance-secrets.service /etc/systemd/system/multi-user.target.wants/osg-instance-secrets.service; \
+    for u in osg-instance-secrets osg-container-setup; do \
+      ln -sf /etc/systemd/system/$u.service /etc/systemd/system/multi-user.target.wants/$u.service; \
+    done; \
+    LR=/etc/logrotate.d/apache2; \
+    if [ -f "$LR" ] && ! grep -q '^[[:space:]]*copytruncate' "$LR"; then \
+      sed -i -e '/^[[:space:]]*create\b/d' -e 's/^\([[:space:]]*\)delaycompress\b/&\n\1copytruncate/' "$LR"; \
+      grep -q '^[[:space:]]*copytruncate' "$LR"; \
+    fi; \
     echo '--- BEFORE ports.conf ---'; \
     cat /etc/apache2/ports.conf || true; \
     { \
@@ -65,3 +85,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apache2ctl -t; \
     echo '--- ACTIVE LISTENERS (grep) ---'; \
     grep -R "^[[:space:]]*Listen" /etc/apache2 || true
+
+# What this OSG layer provides, for deployment scripts to detect
+# (podman image inspect --format '{{ index .Labels "org.osg-htc.testpoint.features" }}').
+LABEL org.osg-htc.testpoint.features="exporter-acl instance-secrets tls-auto state-dirs"
+
+HEALTHCHECK --interval=60s --timeout=30s --start-period=120s --retries=3 \
+  CMD pscheduler troubleshoot --quick >/dev/null 2>&1 || exit 1
