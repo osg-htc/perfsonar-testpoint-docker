@@ -18,6 +18,8 @@
 #     twamp-server, postgresql@...), and the textfile collector reads a
 #     bind-mounted host directory (a host .prom file shows up in /node_exporter,
 #     and the image's own osg-container.prom lands in the host directory)
+#   - /osg/testpoint.json (schema osg-testpoint/1) is served to loopback and an
+#     allowed client, refused (403) to others, and says the pScheduler units run
 #   - pscheduler troubleshoot --quick passes
 #
 # Needs root podman (sudo on GitHub runners). Uses no host ports. The image
@@ -77,7 +79,7 @@ http_code() {  # http_code CLIENT_IP PATH
 log "Image: $IMG"
 FEATURES=$(podman image inspect --format '{{ index .Labels "org.osg-htc.testpoint.features" }}' "$IMG")
 log "Feature label: $FEATURES"
-for f in exporter-acl instance-secrets tls-auto state-dirs textfile; do
+for f in exporter-acl instance-secrets tls-auto state-dirs textfile metadata; do
     check "feature label has $f" grep -qw -- "$f" <<<"$FEATURES"
 done
 
@@ -173,6 +175,23 @@ check "host .prom file reaches /node_exporter" grep -qx 'perfsonar_tp_smoke_host
 check "image build info in /node_exporter" grep -q '^perfsonar_tp_image_build_info{.*features="[^"]*textfile' "$TMP/node.txt"
 check "TLS info in /node_exporter (snakeoil)" grep -q '^perfsonar_tp_tls_info{.*source="snakeoil"' "$TMP/node.txt"
 check "osg-container.prom written to the host directory" test -s "$TMP/textfile/osg-container.prom"
+
+# /osg/testpoint.json: written by osg-testpoint-info.timer 45 s after start.
+for _ in $(seq 1 90); do
+    in_tp test -s /var/lib/osg-testpoint/testpoint.json && break
+    sleep 1
+done
+in_tp curl -sk --max-time 20 https://localhost/osg/testpoint.json > "$TMP/tp.json" 2>/dev/null || true
+check "testpoint.json is osg-testpoint/1 JSON" python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schema"] == "osg-testpoint/1"' "$TMP/tp.json"
+check "testpoint.json: pScheduler units active, summary present" python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert all(d["services"][u] == "active" for u in ("pscheduler-scheduler", "pscheduler-runner", "pscheduler-archiver", "pscheduler-ticker"))
+assert d["summary"]["toolkit_name"] == "perfsonar-testpoint" and d["summary"]["toolkit_version"]
+assert "metadata" in d["osg"]["features"]' "$TMP/tp.json"
+expect 200 "$(http_code "$ALLOWED_IP" /osg/testpoint.json)" "/osg/testpoint.json from allowed $ALLOWED_IP"
+expect 403 "$(http_code "$DENIED_IP" /osg/testpoint.json)" "/osg/testpoint.json from other $DENIED_IP"
+expect 403 "$(http_code "$DENIED_IP" /osg/)" "/osg/ from other $DENIED_IP"
 
 if in_tp timeout 180 pscheduler troubleshoot --quick >"$TMP/troubleshoot.log" 2>&1; then
     pass "pscheduler troubleshoot --quick"

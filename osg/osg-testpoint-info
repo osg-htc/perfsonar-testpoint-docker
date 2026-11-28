@@ -1,0 +1,380 @@
+#!/usr/bin/python3 -I
+"""osg-testpoint-info: write /var/lib/osg-testpoint/testpoint.json, served as
+https://<host>/osg/testpoint.json (behind the exporter allow-list).
+
+A small, versioned description of this testpoint for central services (psetf,
+the analytics ps_meta documents, pwa-next), replacing what they read from the
+toolkit summary (/toolkit/services/host.cgi?method=get_summary). On a testpoint
+that summary takes ~15 s and is wrong in several fields (NTP "not
+synchronized" on PTP-locked hosts, lsregistration/psconfig "not running",
+external_address on another NIC, archive URLs that 404).
+
+Top level (schema "osg-testpoint/1"; fields are only added within a schema):
+  schema, generated, fqdn           this file's version, when, the host's FQDN
+  perfsonar                         {version, bundle}
+  osg                               {build, features, tls: {source, name}}
+  site                              {name, domain, projects, administrator, location} (LS settings)
+  lookup_service                    {client_uuid, hosts: [{names, addresses}]} (one per registered NIC)
+  interfaces                        [{name, mtu, speed_mbps, ipv4, ipv6, hostnames}]
+  psconfig                          {remotes: [url]}
+  clock                             {synchronized, source} (pScheduler's /pscheduler/clock)
+  services                          {unit: active|inactive|failed}
+  host                              from the host's node_exporter textfiles when present:
+                                    {image, chrony, flowd_go, tools, units}
+  summary                           the same information in the toolkit summary's shape, for
+                                    consumers that read get_summary today (psetf -> ps_meta)
+
+Runs from osg-testpoint-info.timer (start + every 10 minutes). Reads only;
+writes only the JSON file. Never prints secrets (none are read).
+"""
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import urllib.request
+
+SCHEMA = "osg-testpoint/1"
+OUT = "/var/lib/osg-testpoint/testpoint.json"
+LS_CONF = "/etc/perfsonar/lsregistrationdaemon.conf"
+LS_UUID = "/var/lib/perfsonar/lsregistrationdaemon/client_uuid"
+RELEASE = "/etc/osg-testpoint/release"
+TEXTFILE_DIR = "/var/lib/prometheus/node-exporter"
+SERVICES = ("pscheduler-scheduler", "pscheduler-runner", "pscheduler-archiver", "pscheduler-ticker",
+            "psconfig-pscheduler-agent", "perfsonar-lsregistrationdaemon", "owamp-server", "twamp-server",
+            "apache2", "postgresql", "node_exporter")
+# toolkit summary service names -> units
+SUMMARY_SERVICES = {"pscheduler": "pscheduler-scheduler", "owamp": "owamp-server", "twamp": "twamp-server",
+                    "lsregistration": "perfsonar-lsregistrationdaemon", "psconfig": "psconfig-pscheduler-agent"}
+
+
+def run(cmd, timeout=20):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+# ---------------------------------------------------------------- Lookup Service settings
+def parse_ls_conf(text):
+    """Top-level settings, <administrator>, and the names/addresses of each <host> block."""
+    top, admin, hosts = {}, {}, []
+    stack, host = [], None
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.match(r"^<(/?)(\w+)", line)
+        if m:
+            if m.group(1):
+                if stack:
+                    stack.pop()
+                if m.group(2) == "host" and host is not None:
+                    hosts.append(host)
+                    host = None
+            else:
+                stack.append(m.group(2))
+                if m.group(2) == "host":
+                    host = {"names": [], "addresses": []}
+            continue
+        parts = line.split(None, 1)
+        key, value = parts[0], (parts[1].strip() if len(parts) > 1 else "")
+        if not stack:
+            top.setdefault(key, []).append(value)
+        elif stack == ["administrator"]:
+            admin[key] = value
+        elif host is not None and stack[-1] in ("host", "service") and key in ("host_name", "address"):
+            (host["addresses"] if is_ip(value) else host["names"]).append(value)
+    for h in hosts:
+        h["names"] = sorted(set(h["names"]))
+        h["addresses"] = sorted(set(h["addresses"]))
+    return top, admin, hosts
+
+
+def is_ip(text):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, text)
+            return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+# ---------------------------------------------------------------- interfaces
+def interfaces():
+    try:
+        links = json.loads(run(["ip", "-j", "addr", "show"]) or "[]")
+    except ValueError:
+        links = []
+    out = []
+    for link in links:
+        name = link.get("ifname")
+        if not name or name == "lo" or "UP" not in (link.get("flags") or []):
+            continue
+        v4 = [a["local"] for a in link.get("addr_info", []) if a.get("family") == "inet" and a.get("scope") == "global"]
+        v6 = [a["local"] for a in link.get("addr_info", []) if a.get("family") == "inet6" and a.get("scope") == "global"]
+        if not v4 and not v6:
+            continue
+        speed = read("/sys/class/net/%s/speed" % name).strip()
+        out.append({"name": name, "mtu": link.get("mtu"), "mac": link.get("address"),
+                    "speed_mbps": int(speed) if speed.lstrip("-").isdigit() and int(speed) > 0 else None,
+                    "ipv4": v4, "ipv6": v6})
+    return out
+
+
+def reverse_names(addresses, ls_hosts, timeout=3.0):
+    """address -> names: the LS host block that lists it, plus reverse DNS (bounded time)."""
+    names = {a: set() for a in addresses}
+    for h in ls_hosts:
+        for a in h["addresses"]:
+            if a in names:
+                names[a].update(h["names"])
+
+    def ptr(a):
+        try:
+            return a, socket.gethostbyaddr(a)[0].lower()
+        except (OSError, UnicodeError):
+            return a, None
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    try:
+        for fut in concurrent.futures.as_completed([pool.submit(ptr, a) for a in addresses], timeout=timeout):
+            a, n = fut.result()
+            if n:
+                names[a].add(n)
+    except concurrent.futures.TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    # podman's /etc/hosts maps the host's address to host.containers.internal (and
+    # host.docker.internal); those names mean nothing outside the container.
+    return {a: sorted(x for x in n if not x.endswith((".containers.internal", ".docker.internal")))
+            for a, n in names.items()
+            if any(not x.endswith((".containers.internal", ".docker.internal")) for x in n)}
+
+
+def resolve(name):
+    try:
+        return {ai[4][0] for ai in socket.getaddrinfo(name, None)}
+    except (OSError, UnicodeError):
+        return set()
+
+
+# ---------------------------------------------------------------- other sources
+def pscheduler_clock():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen("https://localhost/pscheduler/clock", context=ctx, timeout=10) as r:
+            d = json.load(r)
+        return {"synchronized": bool(d.get("synchronized")), "source": d.get("source")}
+    except (OSError, ValueError):
+        return None
+
+
+def psconfig_remotes():
+    text = run(["psconfig", "remote", "list"], timeout=60)
+    start = text.find("[")
+    try:
+        return [r.get("url") for r in json.loads(text[start:])] if start >= 0 else []
+    except (ValueError, AttributeError):
+        return []
+
+
+def unit_states():
+    out = {}
+    for u in SERVICES:
+        state = run(["systemctl", "is-active", u + ".service"]).strip() or "unknown"
+        out[u] = state
+    return out
+
+
+_SAMPLE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+(\S+)')
+_LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+
+
+def textfile_samples():
+    """perfsonar_tp_* samples from the node_exporter textfile directory (host and image metrics)."""
+    samples = []
+    try:
+        files = sorted(f for f in os.listdir(TEXTFILE_DIR) if f.endswith(".prom"))
+    except OSError:
+        return samples
+    for f in files:
+        for line in read(os.path.join(TEXTFILE_DIR, f)).splitlines():
+            if not line.startswith("perfsonar_tp_"):
+                continue
+            m = _SAMPLE.match(line)
+            if not m:
+                continue
+            try:
+                value = float(m.group(3))
+            except ValueError:
+                continue
+            samples.append((m.group(1), dict(_LABEL.findall(m.group(2) or "")), value))
+    return samples
+
+
+def host_view(samples):
+    if not samples:
+        return None
+    view = {"image": None, "chrony": {}, "flowd_go": None, "tools": {}, "units": {}, "tls": None}
+    for name, labels, value in samples:
+        if name == "perfsonar_tp_container_image_info":
+            view["image"] = {k: labels.get(k) for k in ("image", "digest", "manifest_digest", "image_id")}
+        elif name == "perfsonar_tp_chrony_reference_info":
+            view["chrony"]["reference"] = labels.get("name")
+        elif name == "perfsonar_tp_chrony_stratum":
+            view["chrony"]["stratum"] = int(value)
+        elif name == "perfsonar_tp_chrony_system_offset_seconds":
+            view["chrony"]["offset_seconds"] = value
+        elif name == "perfsonar_tp_chrony_synchronized":
+            view["chrony"]["synchronized"] = bool(value)
+        elif name == "perfsonar_tp_flowd_go_info":
+            view["flowd_go"] = {"experiment_id": labels.get("experiment_id"), "activity_id": labels.get("activity_id")}
+        elif name == "perfsonar_tp_tools_script_info":
+            view["tools"][labels.get("script", "?")] = labels.get("version")
+        elif name == "perfsonar_tp_host_unit_active":
+            view["units"][labels.get("unit", "?")] = "active" if value else "inactive"
+        elif name == "perfsonar_tp_tls_info":
+            view["tls"] = {"source": labels.get("source"), "name": labels.get("name") or None}
+    if view["flowd_go"] is not None:
+        view["flowd_go"]["active"] = view["units"].get("flowd-go.service") == "active"
+    if not view["chrony"]:
+        view["chrony"] = None
+    return view
+
+
+def split_tls(view):
+    """(host view or None when there are no host metrics, TLS info written by the image)."""
+    if view is None:
+        return None, None
+    tls = view.pop("tls")
+    if not any(view.values()):
+        return None, tls
+    return view, tls
+
+
+def cpu_info():
+    text = read("/proc/cpuinfo")
+    sockets = {l.split(":", 1)[1].strip() for l in text.splitlines() if l.startswith("physical id")}
+    mem = re.search(r"^MemTotal:\s+(\d+) kB", read("/proc/meminfo"), re.M)
+    return {"cores": os.cpu_count(), "sockets": len(sockets) or 1,
+            "memory_bytes": int(mem.group(1)) * 1024 if mem else None}
+
+
+def first(top, key):
+    v = top.get(key)
+    return v[0] if v else None
+
+
+def build():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    fqdn = (run(["hostname", "-f"]).strip() or socket.getfqdn()).lower()
+    top, admin, ls_hosts = parse_ls_conf(read(LS_CONF))
+    release = dict(l.split("=", 1) for l in read(RELEASE).splitlines() if "=" in l)
+    ifaces = interfaces()
+    all_addrs = [a for i in ifaces for a in i["ipv4"] + i["ipv6"]]
+    names = reverse_names(all_addrs, ls_hosts)
+    for i in ifaces:
+        i["hostnames"] = {a: names[a] for a in i["ipv4"] + i["ipv6"] if a in names}
+    mine = resolve(fqdn)
+    primary = next((i for i in ifaces if mine & set(i["ipv4"] + i["ipv6"])), ifaces[0] if ifaces else None)
+    host, tls = split_tls(host_view(textfile_samples()))
+    clock = pscheduler_clock()
+    remotes = psconfig_remotes()
+    units = unit_states()
+    cpu = cpu_info()
+    psv = run(["dpkg-query", "-W", "-f=${Version}", "perfsonar-testpoint"]).strip() or None
+    location = {"city": first(top, "city"), "region": first(top, "region"), "country": first(top, "country"),
+                "zip_code": first(top, "zip_code"), "latitude": first(top, "latitude"),
+                "longitude": first(top, "longitude")}
+    site = {"name": first(top, "site_name"), "domain": first(top, "domain"), "projects": top.get("site_project", []),
+            "administrator": {"name": admin.get("name"), "email": admin.get("email")} if admin else None,
+            "location": location}
+    uuid = read(LS_UUID).strip() or None
+    return {
+        "schema": SCHEMA,
+        "generated": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "fqdn": fqdn,
+        "perfsonar": {"version": psv, "bundle": "perfsonar-testpoint"},
+        "osg": {"build": release.get("OSG_BUILD") or None,
+                "features": (release.get("OSG_FEATURES") or "").split(), "tls": tls},
+        "site": site,
+        "lookup_service": {"client_uuid": uuid, "hosts": ls_hosts},
+        "interfaces": ifaces,
+        "psconfig": {"remotes": remotes},
+        "clock": clock,
+        "services": units,
+        "host": host,
+        "summary": toolkit_summary(fqdn, primary, ifaces, site, uuid, clock, remotes, units, cpu, psv),
+    }
+
+
+def toolkit_summary(fqdn, primary, ifaces, site, uuid, clock, remotes, units, cpu, psv):
+    """The fields of /toolkit/services/host.cgi?method=get_summary that consumers use, with correct values."""
+    def iface_summary(i):
+        return {"iface": i["name"], "mtu": i["mtu"], "mac": i["mac"],
+                "speed": i["speed_mbps"] * 1000000 if i["speed_mbps"] else None,
+                "ipv4_address": i["ipv4"], "ipv6_address": i["ipv6"], "hostnames": i["hostnames"]}
+
+    ext = None
+    if primary:
+        ext = {"dns_name": fqdn, "iface": primary["name"], "mtu": primary["mtu"],
+               "speed": primary["speed_mbps"] * 1000000 if primary["speed_mbps"] else None,
+               "ipv4_address": primary["ipv4"][0] if primary["ipv4"] else None,
+               "ipv6_address": primary["ipv6"][0] if primary["ipv6"] else None,
+               "address": primary["ipv4"][0] if primary["ipv4"] else (primary["ipv6"][0] if primary["ipv6"] else None)}
+    loc = site["location"]
+    dmi = {k: read("/sys/class/dmi/id/%s" % k).strip() or None for k in ("sys_vendor", "product_name")}
+    os_release = dict(re.findall(r'^(\w+)="?([^"\n]*)"?', read("/etc/os-release"), re.M))
+    return {
+        "toolkit_name": "perfsonar-testpoint",
+        "toolkit_version": psv,
+        "external_address": ext,
+        "interfaces": [iface_summary(i) for i in ifaces],
+        "ntp": {"synchronized": 1 if clock and clock["synchronized"] else 0} if clock else None,
+        "config": {"site_name": site["name"], "domain": site["domain"]},
+        "location": {"city": loc["city"], "state": loc["region"], "country": loc["country"],
+                     "zipcode": loc["zip_code"], "latitude": loc["latitude"], "longitude": loc["longitude"]},
+        "administrator": site["administrator"],
+        "communities": site["projects"],
+        "ls_client_uuid": uuid,
+        "templates": remotes,
+        "services": [{"name": n, "is_running": "yes" if units.get(u) == "active" else "no"}
+                     for n, u in sorted(SUMMARY_SERVICES.items())],
+        "cpu_cores": str(cpu["cores"]) if cpu["cores"] else None,
+        "cpus": str(cpu["sockets"]),
+        "host_memory": round(cpu["memory_bytes"] / 2 ** 30) if cpu["memory_bytes"] else None,
+        "distribution": os_release.get("PRETTY_NAME"),
+        "sys_vendor": dmi["sys_vendor"],
+        "product_name": dmi["product_name"],
+    }
+
+
+def main():
+    doc = build()
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(doc, f, indent=1, sort_keys=False)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)
+
+
+if __name__ == "__main__":
+    main()
