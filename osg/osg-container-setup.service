@@ -1,0 +1,12 @@
+[Unit]
+Description=OSG: per-start settings (TLS certificate choice, persisted state ownership)
+After=osg-instance-secrets.service local-fs.target
+Before=apache2.service perfsonar-lsregistrationdaemon.service psconfig-pscheduler-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/osg-container-setup
+
+[Install]
+WantedBy=multi-user.target
